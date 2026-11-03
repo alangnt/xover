@@ -1,0 +1,308 @@
+#!/usr/bin/env bash
+# xover — a tiny, personal CrossOver: runs Windows apps and games on Apple Silicon Macs.
+#
+# Engine:    Sikarugir's Wine 10.0 build (wine only, no support libraries).
+# Runtime:   Sikarugir's wrapper template, used for its Frameworks folder: the libraries the
+#            engine needs (FreeType, GnuTLS, MoltenVK, ...) and its graphics renderers.
+# Renderers: chosen per bottle, wired in through the engine's WINEDLLPATH_<RENDERER> hooks:
+#              d3dmetal  Apple's D3DMetal, DirectX 11/12 -> Metal (default)
+#              dxvk      DXVK, DirectX 10/11 -> Vulkan -> MoltenVK -> Metal
+#              wined3d   Wine's own DirectX implementation
+# Bottles:   one Wine prefix per app, kept under $XOVER_HOME/bottles/<name>.
+#
+# Why Wine 10: Apple's Game Porting Toolkit is Wine 7.7 and current Steam crashes on it
+# (bcrypt pseudo-handles); on Wine 11 Steam's window stays black (a known macOS regression).
+
+set -euo pipefail
+
+XOVER_HOME="${XOVER_HOME:-$HOME/Library/Application Support/xover}"
+ENGINE_VERSION="10.0_8"
+ENGINE_URL="https://github.com/Sikarugir-App/Engines/releases/download/v1.0/WS12WineSikarugir${ENGINE_VERSION}.tar.xz"
+ENGINE_SHA256="2a6bcf2a3bf13cddf825599b6bc1e3659cbf71e1282c6d77141a92f6ac8d4c68"
+ENGINE_DIR="$XOVER_HOME/engine/wine-sikarugir-$ENGINE_VERSION"
+WINE="$ENGINE_DIR/wswine.bundle/bin/wine"
+WINESERVER="$ENGINE_DIR/wswine.bundle/bin/wineserver"
+RUNTIME_VERSION="1.0.11"
+RUNTIME_URL="https://github.com/Sikarugir-App/Wrapper/releases/download/v1.0/Template-${RUNTIME_VERSION}.tar.xz"
+RUNTIME_SHA256="9fa15479e7ff6abd99c1d07be285fb95f41fc6991586502427152b1f7d6ccb8a"
+RUNTIME_DIR="$XOVER_HOME/engine/sikarugir-template-$RUNTIME_VERSION"
+RUNTIME_LIB="$RUNTIME_DIR/Template-${RUNTIME_VERSION}.app/Contents/Frameworks"
+RENDERERS="$RUNTIME_LIB/renderer"
+DEFAULT_RENDERER="d3dmetal"
+BOTTLES="$XOVER_HOME/bottles"
+LOGS="$XOVER_HOME/logs"
+
+STEAM_SETUP_URL="https://cdn.cloudflare.steamstatic.com/client/installer/SteamSetup.exe"
+STEAM_EXE='C:\Program Files (x86)\Steam\steam.exe'
+
+# Known games: name -> "bottle steam_app_id display name" (a case, since macOS's bash 3.2 has no associative arrays)
+KNOWN_GAMES="yakuza0 cleanstart bentoblocks"
+game_entry() {
+  case "$1" in
+    yakuza0) echo "steam 2988580 Yakuza 0" ;;  # Yakuza 0 Director's Cut (DirectX 12)
+    cleanstart) echo "steam 3693950 Clean Start" ;;  # demo (full game: 3577020)
+    bentoblocks) echo "steam 3529740 Bento Blocks" ;;  # demo (full game: 3311670)
+  esac
+}
+
+die() { echo "xover: $*" >&2; exit 1; }
+info() { echo "==> $*"; }
+
+# One temp dir per invocation, removed on exit.
+TMP_ROOT="$(mktemp -d)"
+trap 'rm -rf "$TMP_ROOT"' EXIT
+scratch_dir() { echo "$TMP_ROOT"; }
+
+need_engine() { [[ -x "$WINE" && -d "$RENDERERS" ]] || die "engine not installed — run: xover setup"; }
+need_bottle() { [[ -d "$BOTTLES/$1" ]] || die "no bottle '$1' — run: xover create $1"; }
+
+# A bottle's renderer is stored in a small file inside it.
+bottle_renderer() { cat "$BOTTLES/$1/xover-renderer" 2>/dev/null || echo "$DEFAULT_RENDERER"; }
+
+# Runs the engine's Wine inside a bottle, with the settings Sikarugir/CrossOver use for games.
+wine_in() {
+  local bottle="$1"; shift
+  local libs="$RUNTIME_LIB"
+  local vars=(
+    "WINEPREFIX=$BOTTLES/$bottle"
+    "WINEDEBUG=${WINEDEBUG:--all}"
+    "WINEMSYNC=${WINEMSYNC:-1}"
+    "WINEESYNC=${WINEESYNC:-1}"
+    "ROSETTA_ADVERTISE_AVX=${ROSETTA_ADVERTISE_AVX:-1}"
+    # winemenubuilder makes Linux-style .desktop shortcuts on the Desktop; useless on macOS.
+    "WINEDLLOVERRIDES=winemenubuilder.exe=d${WINEDLLOVERRIDES:+;$WINEDLLOVERRIDES}"
+  )
+  case "$(bottle_renderer "$bottle")" in
+    d3dmetal)
+      vars+=("WINEDLLPATH_D3DMETAL=$RENDERERS/d3dmetal/wine"
+             "CX_APPLEGPTK_LIBD3DSHARED_PATH=$RENDERERS/d3dmetal/external/libd3dshared.dylib"
+             "MTL_HUD_ENABLED=${XOVER_HUD:-0}")
+      libs="$libs:$RENDERERS/d3dmetal/external" ;;
+    dxvk)
+      vars+=("WINEDLLPATH_DXVK=$RENDERERS/dxvk/wine"
+             "DXVK_ASYNC=1"
+             "DXVK_HUD=${XOVER_HUD:+fps,gpuload}") ;;
+    wined3d) ;;
+    *) die "bottle '$bottle' has an unknown renderer" ;;
+  esac
+  vars+=("DYLD_FALLBACK_LIBRARY_PATH=$libs:/usr/lib")
+  env "${vars[@]}" "$WINE" "$@"
+}
+
+# Runs the engine's wineserver for a bottle (it needs the runtime libraries too).
+wineserver_in() {
+  local bottle="$1"; shift
+  WINEPREFIX="$BOTTLES/$bottle" DYLD_FALLBACK_LIBRARY_PATH="$RUNTIME_LIB:/usr/lib" "$WINESERVER" "$@"
+}
+
+# Waits until every process in a bottle has exited.
+wait_bottle() { wineserver_in "$1" -w; }
+
+# Downloads $2 to $1 and checks it against sha256 $3.
+fetch() {
+  curl -fL --progress-bar -o "$1" "$2"
+  echo "$3  $1" | shasum -a 256 -c --quiet - || die "checksum mismatch for $2"
+}
+
+# install_archive <label> <extract_to> <url> <sha256>
+# Downloads, verifies and extracts an archive unless extract_to already exists.
+install_archive() {
+  local label="$1" dest="$2" url="$3" sha="$4" tmp
+  if [[ -e "$dest" ]]; then info "$label already installed"; return; fi
+  tmp="$(scratch_dir)/$(basename "$url")"
+  info "downloading $label"
+  fetch "$tmp" "$url" "$sha"
+  mkdir -p "$dest"
+  tar -xf "$tmp" -C "$dest"
+  xattr -dr com.apple.quarantine "$dest" 2>/dev/null || true
+}
+
+cmd_setup() {
+  [[ "$(uname -m)" == "arm64" ]] || die "this tool targets Apple Silicon Macs"
+  arch -x86_64 /usr/bin/true 2>/dev/null || die "Rosetta 2 is missing — run: softwareupdate --install-rosetta --agree-to-license"
+  install_archive "engine wine-sikarugir-$ENGINE_VERSION" "$ENGINE_DIR" "$ENGINE_URL" "$ENGINE_SHA256"
+  install_archive "runtime sikarugir-template-$RUNTIME_VERSION" "$RUNTIME_DIR" "$RUNTIME_URL" "$RUNTIME_SHA256"
+  # Wine's Vulkan support looks for libvulkan; MoltenVK serves the same entry points directly.
+  ln -sf libMoltenVK.dylib "$RUNTIME_LIB/libvulkan.1.dylib"
+  info "engine ready: $(cat "$ENGINE_DIR/wswine.bundle/version")"
+}
+
+cmd_create() {
+  local bottle="${1:?usage: xover create <bottle>}"
+  need_engine
+  [[ -d "$BOTTLES/$bottle" ]] && die "bottle '$bottle' already exists"
+  mkdir -p "$BOTTLES"
+  info "creating bottle '$bottle' (first run takes a minute)"
+  wine_in "$bottle" wineboot --init
+  wine_in "$bottle" winecfg -v win10
+  wait_bottle "$bottle"
+  info "bottle ready: $BOTTLES/$bottle (renderer: $(bottle_renderer "$bottle"))"
+}
+
+cmd_renderer() {
+  local bottle="${1:?usage: xover renderer <bottle> [d3dmetal|dxvk|wined3d]}" renderer="${2:-}"
+  need_bottle "$bottle"
+  if [[ -z "$renderer" ]]; then bottle_renderer "$bottle"; return; fi
+  case "$renderer" in
+    d3dmetal|dxvk|wined3d) echo "$renderer" >"$BOTTLES/$bottle/xover-renderer" ;;
+    *) die "unknown renderer '$renderer' (choose: d3dmetal, dxvk, wined3d)" ;;
+  esac
+  info "bottle '$bottle' now uses $renderer (restart its programs to apply)"
+}
+
+cmd_install_steam() {
+  local bottle="${1:-steam}"
+  need_engine
+  [[ -d "$BOTTLES/$bottle" ]] || cmd_create "$bottle"
+  local tmp; tmp="$(scratch_dir)"
+  info "downloading Steam installer"
+  curl -fsSL -o "$tmp/SteamSetup.exe" "$STEAM_SETUP_URL"
+  info "installing Steam into bottle '$bottle'"
+  wine_in "$bottle" "$tmp/SteamSetup.exe" /S
+  wait_bottle "$bottle"
+  [[ -f "$BOTTLES/$bottle/drive_c/Program Files (x86)/Steam/steam.exe" ]] || die "Steam install failed"
+  info "Steam installed — launch it with: xover steam"
+}
+
+# Launches in the background, logging to $LOGS/<bottle>.log so the terminal stays free.
+launch() {
+  local bottle="$1"; shift
+  mkdir -p "$LOGS"
+  local log="$LOGS/$bottle.log"
+  info "launching with $(bottle_renderer "$bottle") (log: $log)"
+  nohup "$0" __wine "$bottle" "$@" >"$log" 2>&1 &
+}
+
+cmd_steam() {
+  local bottle="${1:-steam}"
+  need_engine; need_bottle "$bottle"
+  launch "$bottle" "$STEAM_EXE" -cef-disable-sandbox "${@:2}"
+}
+
+cmd_play() {
+  local game="${1:?usage: xover play <game>  (known: $KNOWN_GAMES)}" entry bottle appid
+  entry="$(game_entry "$game")"
+  [[ -n "$entry" ]] || die "unknown game '$game' (known: $KNOWN_GAMES)"
+  read -r bottle appid _ <<<"$entry"
+  need_engine; need_bottle "$bottle"
+  launch "$bottle" "$STEAM_EXE" -cef-disable-sandbox -applaunch "$appid"
+}
+
+# Makes ~/Applications/<display name>.app, which runs `xover play <game>`, with the game's
+# Steam box art as its icon.
+cmd_app() {
+  local game="${1:?usage: xover app <game>  (known: $KNOWN_GAMES)}" entry bottle appid name
+  entry="$(game_entry "$game")"
+  [[ -n "$entry" ]] || die "unknown game '$game' (known: $KNOWN_GAMES)"
+  read -r bottle appid name <<<"$entry"
+  need_bottle "$bottle"
+
+  local self app="$HOME/Applications/$name.app"
+  self="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
+  rm -rf "$app"
+  mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+  printf '#!/bin/bash\nexec "%s" play %s\n' "$self" "$game" >"$app/Contents/MacOS/launcher"
+  chmod +x "$app/Contents/MacOS/launcher"
+  cat >"$app/Contents/Info.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleName</key><string>$name</string>
+  <key>CFBundleIdentifier</key><string>local.xover.$game</string>
+  <key>CFBundleExecutable</key><string>launcher</string>
+  <key>CFBundleIconFile</key><string>icon</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+</dict>
+</plist>
+EOF
+
+  local art
+  art="$(find "$BOTTLES/$bottle/drive_c/Program Files (x86)/Steam/appcache/librarycache/$appid" \
+          -name library_capsule.jpg 2>/dev/null | head -1)"
+  if [[ -n "$art" ]]; then
+    local set; set="$(scratch_dir)/icon.iconset"
+    mkdir -p "$set"
+    # Box art is portrait (300x450): pad it onto a black square so nothing is cut, then render every icon size.
+    sips -s format png -p 450 450 --padColor 000000 "$art" --out "$set/square.png" >/dev/null 2>&1
+    for size in 16 32 128 256 512; do
+      sips -z $size $size "$set/square.png" --out "$set/icon_${size}x${size}.png" >/dev/null
+      sips -z $((size * 2)) $((size * 2)) "$set/square.png" --out "$set/icon_${size}x${size}@2x.png" >/dev/null
+    done
+    rm "$set/square.png"
+    iconutil -c icns "$set" -o "$app/Contents/Resources/icon.icns"
+  else
+    info "no Steam artwork found for $appid — the app gets a generic icon"
+  fi
+  touch "$app"  # nudges Finder/Dock to pick up the new icon
+  info "created $app — find it in Spotlight or drag it to the Dock"
+}
+
+cmd_run() {
+  local bottle="${1:?usage: xover run <bottle> <program.exe> [args...]}"; shift
+  need_engine; need_bottle "$bottle"
+  launch "$bottle" "$@"
+}
+
+cmd_config() {
+  local bottle="${1:?usage: xover config <bottle>}"
+  need_engine; need_bottle "$bottle"
+  wine_in "$bottle" winecfg
+}
+
+cmd_stop() {
+  local bottle="${1:?usage: xover stop <bottle>}"
+  need_bottle "$bottle"
+  wineserver_in "$bottle" -k || true
+  info "stopped everything in '$bottle'"
+}
+
+cmd_list() {
+  [[ -d "$BOTTLES" ]] || { echo "(no bottles)"; return; }
+  for b in "$BOTTLES"/*/; do
+    [[ -d "$b" ]] || continue
+    b="$(basename "$b")"
+    printf '%-12s %-9s %s\n' "$b" "$(bottle_renderer "$b")" "$(du -sh "$BOTTLES/$b" | cut -f1)"
+  done
+}
+
+cmd_logs() { tail -f "$LOGS/${1:-steam}.log"; }
+
+usage() {
+  cat <<EOF
+xover — run Windows apps on macOS (Wine + D3DMetal/DXVK)
+
+  xover setup                         download the engine (once)
+  xover install-steam [bottle]        create a bottle (default: steam) and install Windows Steam
+  xover steam [bottle]                open Steam
+  xover play <game>                   launch a known game via Steam (known: $KNOWN_GAMES)
+  xover app <game>                    make a Mac app (Dock/Spotlight) that launches a known game
+  xover run <bottle> <exe> [args]     run any Windows program in a bottle
+  xover create <bottle>               create an empty bottle
+  xover renderer <bottle> [name]      show or set the renderer: d3dmetal (default), dxvk, wined3d
+  xover config <bottle>               open Wine settings for a bottle
+  xover stop <bottle>                 kill everything running in a bottle
+  xover list                          list bottles
+  xover logs [bottle]                 follow a bottle's log
+
+Env: XOVER_HUD=1 shows a performance HUD. WINEDEBUG=... for Wine debug output.
+Data lives in: $XOVER_HOME
+EOF
+}
+
+case "${1:-}" in
+  setup)         cmd_setup ;;
+  create)        shift; cmd_create "$@" ;;
+  renderer)      shift; cmd_renderer "$@" ;;
+  install-steam) shift; cmd_install_steam "$@" ;;
+  steam)         shift; cmd_steam "$@" ;;
+  play)          shift; cmd_play "$@" ;;
+  app)           shift; cmd_app "$@" ;;
+  run)           shift; cmd_run "$@" ;;
+  config)        shift; cmd_config "$@" ;;
+  stop)          shift; cmd_stop "$@" ;;
+  list)          cmd_list ;;
+  logs)          shift; cmd_logs "$@" ;;
+  __wine)        shift; wine_in "$@" ;;  # internal: used by launch()
+  *)             usage ;;
+esac
