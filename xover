@@ -38,11 +38,10 @@ STEAM_EXE='C:\Program Files (x86)\Steam\steam.exe'
 
 # Known games: name -> "bottle steam_app_id renderer display name"
 # (a case, since macOS's bash 3.2 has no associative arrays)
-KNOWN_GAMES="yakuza0 dragondogma"
+KNOWN_GAMES="yakuza0"
 game_entry() {
   case "$1" in
     yakuza0)     echo "steam 2988580 d3dmetal Yakuza 0" ;;      # Director's Cut, DirectX 12
-    dragondogma) echo "steam 2054970 d3dmetal Dragons Dogma 2" ;;
   esac
 }
 
