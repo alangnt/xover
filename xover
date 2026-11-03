@@ -28,6 +28,7 @@ RUNTIME_SHA256="9fa15479e7ff6abd99c1d07be285fb95f41fc6991586502427152b1f7d6ccb8a
 RUNTIME_DIR="$XOVER_HOME/engine/sikarugir-template-$RUNTIME_VERSION"
 RUNTIME_LIB="$RUNTIME_DIR/Template-${RUNTIME_VERSION}.app/Contents/Frameworks"
 RENDERERS="$RUNTIME_LIB/renderer"
+GSTREAMER="$RUNTIME_LIB/GStreamer.framework/Versions/1.0"
 DEFAULT_RENDERER="d3dmetal"
 BOTTLES="$XOVER_HOME/bottles"
 LOGS="$XOVER_HOME/logs"
@@ -35,13 +36,13 @@ LOGS="$XOVER_HOME/logs"
 STEAM_SETUP_URL="https://cdn.cloudflare.steamstatic.com/client/installer/SteamSetup.exe"
 STEAM_EXE='C:\Program Files (x86)\Steam\steam.exe'
 
-# Known games: name -> "bottle steam_app_id display name" (a case, since macOS's bash 3.2 has no associative arrays)
-KNOWN_GAMES="yakuza0 cleanstart bentoblocks"
+# Known games: name -> "bottle steam_app_id renderer display name"
+# (a case, since macOS's bash 3.2 has no associative arrays)
+KNOWN_GAMES="yakuza0 dragondogma"
 game_entry() {
   case "$1" in
-    yakuza0) echo "steam 2988580 Yakuza 0" ;;  # Yakuza 0 Director's Cut (DirectX 12)
-    cleanstart) echo "steam 3693950 Clean Start" ;;  # demo (full game: 3577020)
-    bentoblocks) echo "steam 3529740 Bento Blocks" ;;  # demo (full game: 3311670)
+    yakuza0)     echo "steam 2988580 d3dmetal Yakuza 0" ;;      # Director's Cut, DirectX 12
+    dragondogma) echo "steam 2054970 d3dmetal Dragons Dogma 2" ;;
   esac
 }
 
@@ -56,13 +57,14 @@ scratch_dir() { echo "$TMP_ROOT"; }
 need_engine() { [[ -x "$WINE" && -d "$RENDERERS" ]] || die "engine not installed — run: xover setup"; }
 need_bottle() { [[ -d "$BOTTLES/$1" ]] || die "no bottle '$1' — run: xover create $1"; }
 
-# A bottle's renderer is stored in a small file inside it.
+# A bottle's renderer is stored in a small file inside it. XOVER_RENDERER overrides it for one launch.
 bottle_renderer() { cat "$BOTTLES/$1/xover-renderer" 2>/dev/null || echo "$DEFAULT_RENDERER"; }
+active_renderer() { echo "${XOVER_RENDERER:-$(bottle_renderer "$1")}"; }
 
 # Runs the engine's Wine inside a bottle, with the settings Sikarugir/CrossOver use for games.
 wine_in() {
   local bottle="$1"; shift
-  local libs="$RUNTIME_LIB"
+  local libs="$RUNTIME_LIB:$GSTREAMER/lib"
   local vars=(
     "WINEPREFIX=$BOTTLES/$bottle"
     "WINEDEBUG=${WINEDEBUG:--all}"
@@ -71,8 +73,12 @@ wine_in() {
     "ROSETTA_ADVERTISE_AVX=${ROSETTA_ADVERTISE_AVX:-1}"
     # winemenubuilder makes Linux-style .desktop shortcuts on the Desktop; useless on macOS.
     "WINEDLLOVERRIDES=winemenubuilder.exe=d${WINEDLLOVERRIDES:+;$WINEDLLOVERRIDES}"
+    # Media Foundation (game videos and cutscenes) decodes through the template's GStreamer.
+    "GST_PLUGIN_PATH=$GSTREAMER/lib/gstreamer-1.0"
+    "GST_PLUGIN_SYSTEM_PATH=$GSTREAMER/lib/gstreamer-1.0"
+    "GST_PLUGIN_SCANNER=$GSTREAMER/libexec/gstreamer-1.0/gst-plugin-scanner"
   )
-  case "$(bottle_renderer "$bottle")" in
+  case "$(active_renderer "$bottle")" in
     d3dmetal)
       vars+=("WINEDLLPATH_D3DMETAL=$RENDERERS/d3dmetal/wine"
              "CX_APPLEGPTK_LIBD3DSHARED_PATH=$RENDERERS/d3dmetal/external/libd3dshared.dylib"
@@ -168,10 +174,15 @@ cmd_install_steam() {
 launch() {
   local bottle="$1"; shift
   mkdir -p "$LOGS"
-  local log="$LOGS/$bottle.log"
-  info "launching with $(bottle_renderer "$bottle") (log: $log)"
-  nohup "$0" __wine "$bottle" "$@" >"$log" 2>&1 &
+  local log="$LOGS/$bottle.log" renderer
+  renderer="$(active_renderer "$bottle")"
+  info "launching with $renderer (log: $log)"
+  # Remembered so `play` knows which renderer the running Steam (and so its games) is using.
+  echo "$renderer" >"$BOTTLES/$bottle/xover-running-renderer"
+  XOVER_RENDERER="$renderer" nohup "$0" __wine "$bottle" "$@" >"$log" 2>&1 &
 }
+
+steam_running() { pgrep -f 'Steam\\steam\.exe' >/dev/null; }
 
 cmd_steam() {
   local bottle="${1:-steam}"
@@ -180,12 +191,19 @@ cmd_steam() {
 }
 
 cmd_play() {
-  local game="${1:?usage: xover play <game>  (known: $KNOWN_GAMES)}" entry bottle appid
+  local game="${1:?usage: xover play <game>  (known: $KNOWN_GAMES)}" entry bottle appid renderer running
   entry="$(game_entry "$game")"
   [[ -n "$entry" ]] || die "unknown game '$game' (known: $KNOWN_GAMES)"
-  read -r bottle appid _ <<<"$entry"
+  read -r bottle appid renderer _ <<<"$entry"
   need_engine; need_bottle "$bottle"
-  launch "$bottle" "$STEAM_EXE" -cef-disable-sandbox -applaunch "$appid"
+  # Games inherit Steam's renderer, so Steam must be restarted when the game needs another one.
+  running="$(cat "$BOTTLES/$bottle/xover-running-renderer" 2>/dev/null || true)"
+  if steam_running && [[ "$running" != "$renderer" ]]; then
+    info "Steam is running with ${running:-another renderer}; restarting it with $renderer"
+    wineserver_in "$bottle" -k || true
+    wait_bottle "$bottle"
+  fi
+  XOVER_RENDERER="$renderer" launch "$bottle" "$STEAM_EXE" -cef-disable-sandbox -applaunch "$appid"
 }
 
 # Makes ~/Applications/<display name>.app, which runs `xover play <game>`, with the game's
@@ -194,7 +212,7 @@ cmd_app() {
   local game="${1:?usage: xover app <game>  (known: $KNOWN_GAMES)}" entry bottle appid name
   entry="$(game_entry "$game")"
   [[ -n "$entry" ]] || die "unknown game '$game' (known: $KNOWN_GAMES)"
-  read -r bottle appid name <<<"$entry"
+  read -r bottle appid _ name <<<"$entry"
   need_bottle "$bottle"
 
   local self app="$HOME/Applications/$name.app"
