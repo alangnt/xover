@@ -49,14 +49,7 @@ xover add 2988580 Yakuza 0      # adds the game; it gets the short name yakuza-0
 xover remove yakuza-0
 ```
 
-You can also edit the file by hand. To start from the template:
-
-```sh
-mkdir -p ~/Library/Application\ Support/xover
-cp games.example ~/Library/Application\ Support/xover/games.conf
-```
-
-Add one line per game:
+You can also edit the file by hand. Put one line per game; lines starting with `#` are comments:
 
 ```text
 # name     bottle  steam_app_id  renderer  display name

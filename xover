@@ -36,8 +36,9 @@ LOGS="$XOVER_HOME/logs"
 STEAM_SETUP_URL="https://cdn.cloudflare.steamstatic.com/client/installer/SteamSetup.exe"
 STEAM_EXE='C:\Program Files (x86)\Steam\steam.exe'
 
-# Your games live in a plain text file, one per line (see games.example):
+# Your games live in a plain text file, created by `xover add` (or the GUI), one per line:
 #   <name> <bottle> <steam_app_id> <renderer> <display name>
+# Lines starting with # are comments.
 GAMES_FILE="${XOVER_GAMES:-$XOVER_HOME/games.conf}"
 GAMES_BOTTLE="steam"  # bottle that `xover add` puts new games in (install-steam's default)
 GUI_APP="$HOME/Applications/xover.app"
@@ -73,7 +74,7 @@ known_games() {
 # Looks a game up in the games file and sets GAME_BOTTLE, GAME_APPID, GAME_RENDERER, GAME_NAME.
 load_game() {
   local game="$1" name bottle appid renderer display
-  [[ -f "$GAMES_FILE" ]] || die "no games file at $GAMES_FILE — copy games.example there and add your games"
+  [[ -f "$GAMES_FILE" ]] || die "no games yet — add one with: xover add <steam_app_id> <name>  (or xover gui)"
   while read -r name bottle appid renderer display || [[ -n "$name" ]]; do
     if [[ "$name" == "$game" ]]; then
       [[ -n "$display" ]] || die "'$game' in $GAMES_FILE needs: <name> <bottle> <steam_app_id> <renderer> <display name>"
@@ -329,7 +330,7 @@ cmd_logs() { tail -f "$LOGS/${1:-steam}.log"; }
 
 cmd_games() {
   echo "games file: $GAMES_FILE"
-  [[ -f "$GAMES_FILE" ]] || { echo "(missing — copy games.example there and add your games)"; return; }
+  [[ -f "$GAMES_FILE" ]] || { echo "(no games yet — add one with: xover add <steam_app_id> <name>)"; return; }
   grep -Ev '^[[:space:]]*(#|$)' "$GAMES_FILE" || echo "(no games yet)"
 }
 
