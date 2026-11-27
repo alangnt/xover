@@ -36,17 +36,58 @@ LOGS="$XOVER_HOME/logs"
 STEAM_SETUP_URL="https://cdn.cloudflare.steamstatic.com/client/installer/SteamSetup.exe"
 STEAM_EXE='C:\Program Files (x86)\Steam\steam.exe'
 
-# Known games: name -> "bottle steam_app_id renderer display name"
-# (a case, since macOS's bash 3.2 has no associative arrays)
-KNOWN_GAMES="yakuza0, round"
-game_entry() {
-  case "$1" in
-    yakuza0)     echo "steam 2988580 d3dmetal Yakuza 0" ;;      # Director's Cut, DirectX 12
-    round)       echo "steam 5520370 d3dmetal Round and Round Inc. Demo";;
-  esac
-}
+# Your games live in a plain text file, one per line (see games.example):
+#   <name> <bottle> <steam_app_id> <renderer> <display name>
+GAMES_FILE="${XOVER_GAMES:-$XOVER_HOME/games.conf}"
+GAMES_BOTTLE="steam"  # bottle that `xover add` puts new games in (install-steam's default)
+GUI_APP="$HOME/Applications/xover.app"
 
 die() { echo "xover: $*" >&2; exit 1; }
+
+# Absolute path of this script, following symlinks (so a symlink on PATH still finds gui/).
+script_path() { realpath "$0" 2>/dev/null || echo "$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"; }
+
+# Path of a game's Steam box art, once Steam has cached it (empty otherwise).
+game_art() {
+  find "$BOTTLES/$1/drive_c/Program Files (x86)/Steam/appcache/librarycache/$2" \
+    -name library_capsule.jpg 2>/dev/null | head -1 || true
+}
+
+# "Yakuza 0" -> "yakuza-0": the short name `xover play` takes.
+slugify() {
+  # macOS's iconv spells accents out ("é" -> "'e"), so those marks are dropped before the rest.
+  printf '%s' "$1" | iconv -f UTF-8 -t ASCII//TRANSLIT 2>/dev/null | tr -d "'\"^\`~" | tr '[:upper:]' '[:lower:]' \
+    | tr -cs 'a-z0-9' '-' | sed -e 's/^-*//' -e 's/-*$//' || true
+}
+
+# Whether the games file has a game with short name $1.
+game_exists() { [[ -f "$GAMES_FILE" ]] && awk -v g="$1" '$1 == g { found = 1 } END { exit !found }' "$GAMES_FILE"; }
+
+# Comma-separated names of the games in the games file.
+known_games() {
+  local names=""
+  [[ -f "$GAMES_FILE" ]] && names="$(awk '!/^[[:space:]]*(#|$)/ { printf "%s%s", sep, $1; sep = ", " }' "$GAMES_FILE")"
+  echo "${names:-none yet — add some to $GAMES_FILE}"
+}
+
+# Looks a game up in the games file and sets GAME_BOTTLE, GAME_APPID, GAME_RENDERER, GAME_NAME.
+load_game() {
+  local game="$1" name bottle appid renderer display
+  [[ -f "$GAMES_FILE" ]] || die "no games file at $GAMES_FILE — copy games.example there and add your games"
+  while read -r name bottle appid renderer display || [[ -n "$name" ]]; do
+    if [[ "$name" == "$game" ]]; then
+      [[ -n "$display" ]] || die "'$game' in $GAMES_FILE needs: <name> <bottle> <steam_app_id> <renderer> <display name>"
+      [[ "$appid" =~ ^[0-9]+$ ]] || die "'$game' in $GAMES_FILE: '$appid' is not a Steam app ID"
+      case "$renderer" in
+        d3dmetal|dxvk|wined3d) ;;
+        *) die "'$game' in $GAMES_FILE: unknown renderer '$renderer' (choose: d3dmetal, dxvk, wined3d)" ;;
+      esac
+      GAME_BOTTLE="$bottle" GAME_APPID="$appid" GAME_RENDERER="$renderer" GAME_NAME="$display"
+      return
+    fi
+  done <"$GAMES_FILE"
+  die "unknown game '$game' (known: $(known_games))"
+}
 info() { echo "==> $*"; }
 
 # One temp dir per invocation, removed on exit.
@@ -194,10 +235,9 @@ cmd_steam() {
 }
 
 cmd_play() {
-  local game="${1:?usage: xover play <game>  (known: $KNOWN_GAMES)}" entry bottle appid renderer running
-  entry="$(game_entry "$game")"
-  [[ -n "$entry" ]] || die "unknown game '$game' (known: $KNOWN_GAMES)"
-  read -r bottle appid renderer _ <<<"$entry"
+  local game="${1:?usage: xover play <game>  (known: $(known_games))}" running
+  load_game "$game"
+  local bottle="$GAME_BOTTLE" appid="$GAME_APPID" renderer="$GAME_RENDERER"
   need_engine; need_bottle "$bottle"
   # Games inherit Steam's renderer, so Steam must be restarted when the game needs another one.
   running="$(cat "$BOTTLES/$bottle/xover-running-renderer" 2>/dev/null || true)"
@@ -212,14 +252,13 @@ cmd_play() {
 # Makes ~/Applications/<display name>.app, which runs `xover play <game>`, with the game's
 # Steam box art as its icon.
 cmd_app() {
-  local game="${1:?usage: xover app <game>  (known: $KNOWN_GAMES)}" entry bottle appid name
-  entry="$(game_entry "$game")"
-  [[ -n "$entry" ]] || die "unknown game '$game' (known: $KNOWN_GAMES)"
-  read -r bottle appid _ name <<<"$entry"
+  local game="${1:?usage: xover app <game>  (known: $(known_games))}"
+  load_game "$game"
+  local bottle="$GAME_BOTTLE" appid="$GAME_APPID" name="$GAME_NAME"
   need_bottle "$bottle"
 
   local self app="$HOME/Applications/$name.app"
-  self="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
+  self="$(script_path)"
   rm -rf "$app"
   mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
   printf '#!/bin/bash\nexec "%s" play %s\n' "$self" "$game" >"$app/Contents/MacOS/launcher"
@@ -239,8 +278,7 @@ cmd_app() {
 EOF
 
   local art
-  art="$(find "$BOTTLES/$bottle/drive_c/Program Files (x86)/Steam/appcache/librarycache/$appid" \
-          -name library_capsule.jpg 2>/dev/null | head -1)"
+  art="$(game_art "$bottle" "$appid")"
   if [[ -n "$art" ]]; then
     local set; set="$(scratch_dir)/icon.iconset"
     mkdir -p "$set"
@@ -289,6 +327,83 @@ cmd_list() {
 
 cmd_logs() { tail -f "$LOGS/${1:-steam}.log"; }
 
+cmd_games() {
+  echo "games file: $GAMES_FILE"
+  [[ -f "$GAMES_FILE" ]] || { echo "(missing — copy games.example there and add your games)"; return; }
+  grep -Ev '^[[:space:]]*(#|$)' "$GAMES_FILE" || echo "(no games yet)"
+}
+
+# xover add <steam_app_id> <display name>: appends a game, with a short name made from its display name.
+cmd_add() {
+  local appid="${1:-}" display name
+  shift || true
+  display="$*"
+  [[ "$appid" =~ ^[0-9]+$ && -n "$display" ]] || die "usage: xover add <steam_app_id> <display name>"
+  if [[ -f "$GAMES_FILE" ]]; then
+    name="$(awk -v id="$appid" '!/^[[:space:]]*#/ && $3 == id { print $1; exit }' "$GAMES_FILE")"
+    [[ -z "$name" ]] || die "Steam app $appid is already in your games (as '$name')"
+  fi
+  name="$(slugify "$display")"
+  [[ -n "$name" ]] || name="game"
+  if game_exists "$name"; then name="$name-$appid"; fi
+  mkdir -p "$(dirname "$GAMES_FILE")"
+  # Don't glue the new line onto a last line that has no newline.
+  if [[ -s "$GAMES_FILE" && -n "$(tail -c1 "$GAMES_FILE")" ]]; then echo >>"$GAMES_FILE"; fi
+  printf '%-10s %-7s %-12s %-9s %s\n' "$name" "$GAMES_BOTTLE" "$appid" "$DEFAULT_RENDERER" "$display" >>"$GAMES_FILE"
+  info "added $display — play it with: xover play $name"
+}
+
+cmd_remove() {
+  local game="${1:?usage: xover remove <game>}" tmp
+  game_exists "$game" || die "unknown game '$game' (known: $(known_games))"
+  tmp="$(scratch_dir)/games.conf"
+  awk -v g="$game" '$1 != g' "$GAMES_FILE" >"$tmp"
+  cat "$tmp" >"$GAMES_FILE"  # rewrites in place, so a symlinked games file stays a symlink
+  info "removed $game"
+}
+
+# Internal, for the GUI: one game per line, tab-separated: name bottle appid renderer display art.
+cmd_games_tsv() {
+  [[ -f "$GAMES_FILE" ]] || return 0
+  local name bottle appid renderer display
+  while read -r name bottle appid renderer display || [[ -n "$name" ]]; do
+    if [[ -n "$display" && "$name" != \#* ]]; then
+      printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$name" "$bottle" "$appid" "$renderer" "$display" "$(game_art "$bottle" "$appid")"
+    fi
+  done <"$GAMES_FILE"
+}
+
+# Builds ~/Applications/xover.app from gui/ (again whenever the source changes) and opens it.
+cmd_gui() {
+  local self src bin
+  self="$(script_path)"
+  src="$(dirname "$self")/gui/XoverGUI.swift"
+  bin="$GUI_APP/Contents/MacOS/xover-gui"
+  [[ -f "$src" ]] || die "GUI source not found at $src"
+  if [[ ! -x "$bin" || "$src" -nt "$bin" ]]; then
+    command -v swiftc >/dev/null || die "building the GUI needs Swift — run: xcode-select --install"
+    info "building $GUI_APP (takes a minute the first time)"
+    mkdir -p "$GUI_APP/Contents/MacOS" "$GUI_APP/Contents/Resources"
+    swiftc -O -parse-as-library -o "$bin" "$src"
+    cat >"$GUI_APP/Contents/Info.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleName</key><string>xover</string>
+  <key>CFBundleIdentifier</key><string>local.xover.gui</string>
+  <key>CFBundleExecutable</key><string>xover-gui</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>NSHighResolutionCapable</key><true/>
+</dict>
+</plist>
+EOF
+  fi
+  # The app runs this script for everything; refreshed on every launch in case the repo moved.
+  echo "$self" >"$GUI_APP/Contents/Resources/xover-path"
+  open "$GUI_APP"
+}
+
 usage() {
   cat <<EOF
 xover — run Windows apps on macOS (Wine + D3DMetal/DXVK)
@@ -296,8 +411,12 @@ xover — run Windows apps on macOS (Wine + D3DMetal/DXVK)
   xover setup                         download the engine (once)
   xover install-steam [bottle]        create a bottle (default: steam) and install Windows Steam
   xover steam [bottle]                open Steam
-  xover play <game>                   launch a known game via Steam (known: $KNOWN_GAMES)
-  xover app <game>                    make a Mac app (Dock/Spotlight) that launches a known game
+  xover play <game>                   launch a game from your games file via Steam (known: $(known_games))
+  xover app <game>                    make a Mac app (Dock/Spotlight) that launches a game
+  xover games                         show your games file and the games in it
+  xover add <steam_id> <name>         add a game to your games file
+  xover remove <game>                 remove a game from your games file
+  xover gui                           open the games window (add, remove and play games)
   xover run <bottle> <exe> [args]     run any Windows program in a bottle
   xover create <bottle>               create an empty bottle
   xover renderer <bottle> [name]      show or set the renderer: d3dmetal (default), dxvk, wined3d
@@ -307,7 +426,9 @@ xover — run Windows apps on macOS (Wine + D3DMetal/DXVK)
   xover logs [bottle]                 follow a bottle's log
 
 Env: XOVER_HUD=1 shows a performance HUD. WINEDEBUG=... for Wine debug output.
+     XOVER_GAMES=<file> uses another games file.
 Data lives in: $XOVER_HOME
+Games file:    $GAMES_FILE
 EOF
 }
 
@@ -324,6 +445,11 @@ case "${1:-}" in
   stop)          shift; cmd_stop "$@" ;;
   list)          cmd_list ;;
   logs)          shift; cmd_logs "$@" ;;
+  games)         cmd_games ;;
+  add)           shift; cmd_add "$@" ;;
+  remove)        shift; cmd_remove "$@" ;;
+  gui)           cmd_gui ;;
+  __games)       cmd_games_tsv ;;  # internal: used by the GUI
   __wine)        shift; wine_in "$@" ;;  # internal: used by launch()
   *)             usage ;;
 esac
