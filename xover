@@ -38,10 +38,11 @@ STEAM_EXE='C:\Program Files (x86)\Steam\steam.exe'
 
 # Known games: name -> "bottle steam_app_id renderer display name"
 # (a case, since macOS's bash 3.2 has no associative arrays)
-KNOWN_GAMES="yakuza0"
+KNOWN_GAMES="yakuza0, round"
 game_entry() {
   case "$1" in
     yakuza0)     echo "steam 2988580 d3dmetal Yakuza 0" ;;      # Director's Cut, DirectX 12
+    round)       echo "steam 5520370 d3dmetal Round and Round Inc. Demo";;
   esac
 }
 
@@ -70,6 +71,9 @@ wine_in() {
     "WINEMSYNC=${WINEMSYNC:-1}"
     "WINEESYNC=${WINEESYNC:-1}"
     "ROSETTA_ADVERTISE_AVX=${ROSETTA_ADVERTISE_AVX:-1}"
+    # Newer Unity IL2CPP/.NET games abort at startup without ICU (Windows' icu.dll), which Wine
+    # lacks; invariant globalization mode skips ICU. Steam passes it on to the games it launches.
+    "DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=${DOTNET_SYSTEM_GLOBALIZATION_INVARIANT:-1}"
     # winemenubuilder makes Linux-style .desktop shortcuts on the Desktop; useless on macOS.
     "WINEDLLOVERRIDES=winemenubuilder.exe=d${WINEDLLOVERRIDES:+;$WINEDLLOVERRIDES}"
     # Media Foundation (game videos and cutscenes) decodes through the template's GStreamer.
