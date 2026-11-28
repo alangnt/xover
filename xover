@@ -68,7 +68,7 @@ game_exists() { [[ -f "$GAMES_FILE" ]] && awk -v g="$1" '$1 == g { found = 1 } E
 known_games() {
   local names=""
   [[ -f "$GAMES_FILE" ]] && names="$(awk '!/^[[:space:]]*(#|$)/ { printf "%s%s", sep, $1; sep = ", " }' "$GAMES_FILE")"
-  echo "${names:-none yet — add some to $GAMES_FILE}"
+  echo "${names:-none yet — add one with: xover add <steam_app_id> <name>}"
 }
 
 # Looks a game up in the games file and sets GAME_BOTTLE, GAME_APPID, GAME_RENDERER, GAME_NAME.

@@ -18,7 +18,7 @@ It uses a Wine 10 build and runtime libraries from [Sikarugir](https://github.co
 ## Quick start
 
 ```sh
-git clone <this repo> && cd <repo>
+git clone https://github.com/alangnt/xover.git && cd xover
 ./xover setup              # downloads the engine and runtime, verified by checksum
 ./xover install-steam      # creates a "steam" bottle and installs Windows Steam
 ./xover steam              # opens Steam: log in and install your games
