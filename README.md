@@ -18,7 +18,7 @@ It uses a Wine 10 build and runtime libraries from [Sikarugir](https://github.co
 ## Quick start
 
 ```sh
-git clone <this repo> && cd <repo>
+git clone https://github.com/alangnt/xover.git && cd xover
 ./xover setup              # downloads the engine and runtime, verified by checksum
 ./xover install-steam      # creates a "steam" bottle and installs Windows Steam
 ./xover steam              # opens Steam: log in and install your games
@@ -38,7 +38,7 @@ xover gui
 
 ![The xover games window: a list of games with box art and Play buttons, and a form to add a game by name and Steam ID](gui/screenshot.png)
 
-In the window, type a game's name and its Steam ID, then click **Add**. You can also paste the full store link into the ID field. Click **Play** to launch a game, or the trash icon to remove it from the list. The toolbar buttons open Steam and reload the list.
+In the window, type a game's name and its Steam ID, then click **Add**. You can also paste the full store link into the ID field. Click **Play** to launch a game, or the trash icon to remove it from the list. The menu next to **Play** sets the game's renderer. The toolbar buttons open Steam and reload the list.
 
 The first time you run `xover gui`, it builds `~/Applications/xover.app` from [`gui/XoverGUI.swift`](gui/XoverGUI.swift). This needs Swift (`xcode-select --install`). After that, you can open the app from Spotlight or the Dock. If the Swift source changes, `xover gui` rebuilds the app.
 
@@ -56,7 +56,11 @@ You can also edit the file by hand. Put one line per game; lines starting with `
 yakuza0    steam   2988580       d3dmetal  Yakuza 0
 ```
 
-The Steam app ID is the number in the game's store URL (`store.steampowered.com/app/<id>/`). New games use `d3dmetal`. If a game doesn't start or renders incorrectly, change its renderer in the file to `dxvk` or `wined3d`.
+The Steam app ID is the number in the game's store URL (`store.steampowered.com/app/<id>/`). New games use `d3dmetal`. If a game doesn't start or renders incorrectly, switch it to `dxvk` or `wined3d`, either in the games window or with:
+
+```sh
+xover set-renderer yakuza-0 dxvk
+```
 
 Then:
 
@@ -79,6 +83,7 @@ xover app <game>                    make a Mac app (Dock/Spotlight) that launche
 xover games                         show your games file and the games in it
 xover add <steam_id> <name>         add a game to your games file
 xover remove <game>                 remove a game from your games file
+xover set-renderer <game> <name>    change a game's renderer: d3dmetal (default), dxvk, wined3d
 xover gui                           open the games window (add, remove and play games)
 xover run <bottle> <exe> [args]     run any Windows program in a bottle
 xover create <bottle>               create an empty bottle

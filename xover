@@ -68,7 +68,7 @@ game_exists() { [[ -f "$GAMES_FILE" ]] && awk -v g="$1" '$1 == g { found = 1 } E
 known_games() {
   local names=""
   [[ -f "$GAMES_FILE" ]] && names="$(awk '!/^[[:space:]]*(#|$)/ { printf "%s%s", sep, $1; sep = ", " }' "$GAMES_FILE")"
-  echo "${names:-none yet — add some to $GAMES_FILE}"
+  echo "${names:-none yet — add one with: xover add <steam_app_id> <name>}"
 }
 
 # Looks a game up in the games file and sets GAME_BOTTLE, GAME_APPID, GAME_RENDERER, GAME_NAME.
@@ -363,6 +363,30 @@ cmd_remove() {
   info "removed $game"
 }
 
+# xover set-renderer <game> <renderer>: changes the renderer a game is played with.
+cmd_set_renderer() {
+  local game="${1:-}" renderer="${2:-}" tmp line name bottle appid display
+  [[ -n "$game" && -n "$renderer" ]] || die "usage: xover set-renderer <game> <d3dmetal|dxvk|wined3d>"
+  case "$renderer" in
+    d3dmetal|dxvk|wined3d) ;;
+    *) die "unknown renderer '$renderer' (choose: d3dmetal, dxvk, wined3d)" ;;
+  esac
+  load_game "$game"  # checks the game exists and its line is well formed
+  if [[ "$GAME_RENDERER" == "$renderer" ]]; then info "$game already uses $renderer"; return; fi
+  tmp="$(scratch_dir)/games.conf"
+  # Rewrites only the game's line; comments and other games are copied as they are.
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    read -r name bottle appid _ display <<<"$line" || true
+    if [[ "$name" == "$game" ]]; then
+      printf '%-10s %-7s %-12s %-9s %s\n' "$name" "$bottle" "$appid" "$renderer" "$display"
+    else
+      printf '%s\n' "$line"
+    fi
+  done <"$GAMES_FILE" >"$tmp"
+  cat "$tmp" >"$GAMES_FILE"  # rewrites in place, so a symlinked games file stays a symlink
+  info "$game now uses $renderer (from the next time you play it)"
+}
+
 # Internal, for the GUI: one game per line, tab-separated: name bottle appid renderer display art.
 cmd_games_tsv() {
   [[ -f "$GAMES_FILE" ]] || return 0
@@ -417,6 +441,7 @@ xover — run Windows apps on macOS (Wine + D3DMetal/DXVK)
   xover games                         show your games file and the games in it
   xover add <steam_id> <name>         add a game to your games file
   xover remove <game>                 remove a game from your games file
+  xover set-renderer <game> <name>    change a game's renderer: d3dmetal (default), dxvk, wined3d
   xover gui                           open the games window (add, remove and play games)
   xover run <bottle> <exe> [args]     run any Windows program in a bottle
   xover create <bottle>               create an empty bottle
@@ -449,6 +474,7 @@ case "${1:-}" in
   games)         cmd_games ;;
   add)           shift; cmd_add "$@" ;;
   remove)        shift; cmd_remove "$@" ;;
+  set-renderer)  shift; cmd_set_renderer "$@" ;;
   gui)           cmd_gui ;;
   __games)       cmd_games_tsv ;;  # internal: used by the GUI
   __wine)        shift; wine_in "$@" ;;  # internal: used by launch()

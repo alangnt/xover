@@ -18,6 +18,15 @@ struct Game: Identifiable {
     let artPath: String  // Steam box art, empty until Steam has cached it
 }
 
+/// The graphics renderers a game can use, as `xover set-renderer` names them.
+enum Renderer {
+    static let all: [(id: String, label: String)] = [
+        ("d3dmetal", "D3DMetal (default)"),
+        ("dxvk", "DXVK"),
+        ("wined3d", "WineD3D"),
+    ]
+}
+
 enum Xover {
     static let scriptPath: String = {
         if let path = ProcessInfo.processInfo.environment["XOVER_SCRIPT"] { return path }
@@ -82,6 +91,11 @@ final class Library: ObservableObject {
     func add(name: String, appID: String) async -> Bool { await perform(["add", appID, name]) }
 
     func remove(_ game: Game) async { await perform(["remove", game.id]) }
+
+    func setRenderer(_ renderer: String, for game: Game) async {
+        guard renderer != game.renderer else { return }
+        await perform(["set-renderer", game.id, renderer])
+    }
 
     func play(_ game: Game) async {
         launching.insert(game.id)
@@ -152,6 +166,7 @@ struct ContentView: View {
                         game: game,
                         launching: library.launching.contains(game.id),
                         play: { Task { await library.play(game) } },
+                        setRenderer: { renderer in Task { await library.setRenderer(renderer, for: game) } },
                         remove: { gameToRemove = game }
                     )
                 }
@@ -198,18 +213,28 @@ struct GameRow: View {
     let game: Game
     let launching: Bool
     let play: () -> Void
+    let setRenderer: (String) -> Void
     let remove: () -> Void
+
+    private var renderer: Binding<String> {
+        Binding(get: { game.renderer }, set: setRenderer)
+    }
 
     var body: some View {
         HStack(spacing: 12) {
             BoxArt(path: game.artPath)
             VStack(alignment: .leading, spacing: 2) {
                 Text(game.name).font(.headline)
-                Text("Steam ID \(game.appID) · \(game.renderer)")
+                Text("Steam ID \(game.appID)")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
             Spacer()
+            Picker("Renderer", selection: renderer) { rendererOptions }
+                .pickerStyle(.menu)
+                .labelsHidden()
+                .fixedSize()
+                .help("Graphics renderer. If the game doesn't start or looks wrong, try another one.")
             if launching { ProgressView().controlSize(.small) }
             Button("Play", action: play)
                 .buttonStyle(.borderedProminent)
@@ -221,8 +246,15 @@ struct GameRow: View {
         .padding(.vertical, 4)
         .contextMenu {
             Button("Play", action: play)
+            Picker("Renderer", selection: renderer) { rendererOptions }
             Divider()
             Button("Remove…", role: .destructive, action: remove)
+        }
+    }
+
+    @ViewBuilder private var rendererOptions: some View {
+        ForEach(Renderer.all, id: \.id) { option in
+            Text(option.label).tag(option.id)
         }
     }
 }
